@@ -32,7 +32,6 @@
 })();
 
 var fs = require('fs');
-var cp = require('child_process');
 var crypto = require('crypto');
 var path = require('path');
 var ssh2 = require('ssh2');
@@ -51,6 +50,7 @@ var config = {
   shell: '/bin/bash',
   home: '/root',
   script: '/usr/bin/script',
+  workerRun: '/opt/tizenpwn-ssh/var/worker',
   logCommands: false
 };
 
@@ -70,6 +70,7 @@ function parseArgs(argv) {
       case '--shell': config.shell = value; break;
       case '--home': config.home = value; break;
       case '--script': config.script = value; break;
+      case '--worker-run': config.workerRun = value; break;
       default:
         console.error('unknown argument: ' + arg);
         process.exit(2);
@@ -192,67 +193,291 @@ function statusFor(error) {
   return STATUS.FAILURE;
 }
 
-function quote(value) {
-  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+// Execution backend. This node build (v4.4.3 / libuv 1.8.0) cannot spawn
+// children: uv_spawn reports a uniform -13 for every target and closing the
+// process handle aborts inside uv_close. A bash worker (ssh-exec-worker.sh,
+// started by start-sshd.sh before this process) does all the spawning. The
+// server talks to it over two control FIFOs using plain fs reads/writes,
+// which node 4 handles correctly (verified on-device).
+var worker = {
+  seq: 0,
+  fin: null,
+  fout: null,
+  reader: null,
+  buf: '',
+  ready: false,
+  helloWaiters: [],
+  sessions: {}
+};
+
+function workerSend() {
+  var line = Array.prototype.slice.call(arguments).join('\t') + '\n';
+  fs.write(worker.fin, line, null, 'utf8', function(error) {
+    if (error) log('worker write error: ' + error.message);
+  });
 }
 
-function startCommand(stream, command, ptyInfo) {
-  var environment = {
-    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-    HOME: config.home,
-    USER: config.user,
-    LOGNAME: config.user,
-    SHELL: config.shell,
-    LANG: 'C',
-    HISTFILE: '/dev/null'
-  };
-  if (ptyInfo) {
-    environment.TERM = ptyInfo.term || 'xterm';
-    environment.COLUMNS = String(ptyInfo.cols || 80);
-    environment.LINES = String(ptyInfo.rows || 24);
+function workerFrame(line) {
+  var fields = line.split('\t');
+  var kind = fields[0];
+  var session;
+  if (kind === 'READY') {
+    worker.ready = true;
+    log('worker ready uid=' + fields[1] + ' pid=' + fields[3]);
+    var waiters = worker.helloWaiters;
+    worker.helloWaiters = [];
+    for (var i = 0; i < waiters.length; i++) waiters[i]();
+    return;
   }
-  var child;
-  if (ptyInfo) {
-    var inner = quote(config.shell) +
-      (command === null ? ' -l' : ' -c ' + quote(command));
-    child = cp.spawn(config.script, ['-q', '-c', inner, '/dev/null'], {
-      cwd: config.home,
-      env: environment
+  if (kind === 'OK') {
+    session = worker.sessions[fields[1]];
+    if (session) sessionOpened(session);
+    return;
+  }
+  if (kind === 'EXIT') {
+    session = worker.sessions[fields[1]];
+    if (!session) return;
+    var code = parseInt(fields[2], 10);
+    log('dbg session-exit seq=' + fields[1] + ' code=' + fields[2]);
+    sessionFinished(session, isNaN(code) ? 1 : code);
+    return;
+  }
+  if (kind === 'ERR') {
+    log('worker error seq=' + fields[1] + ': ' + fields[2]);
+    return;
+  }
+  log('worker frame: ' + line);
+}
+
+function workerFeed(chunk) {
+  worker.buf += chunk.toString('utf8');
+  var newline = worker.buf.indexOf('\n');
+  while (newline >= 0) {
+    var line = worker.buf.slice(0, newline);
+    worker.buf = worker.buf.slice(newline + 1);
+    if (line) workerFrame(line);
+    newline = worker.buf.indexOf('\n');
+  }
+}
+
+function workerStart() {
+  worker.fin = fs.openSync(config.workerRun + '/ctrl.in', 'r+');
+  worker.fout = fs.openSync(config.workerRun + '/ctrl.out', 'r+');
+  worker.reader = fs.createReadStream(null, { fd: worker.fout });
+  worker.reader.on('data', function(chunk) {
+    log('dbg worker-frame-chunk bytes=' + chunk.length);
+    workerFeed(chunk);
+  });
+  worker.reader.on('end', function() {
+    log('dbg worker reader end');
+  });
+  worker.reader.on('close', function() {
+    log('dbg worker reader close');
+  });
+  worker.reader.on('error', function(error) {
+    log('worker reader error: ' + error.message);
+  });
+}
+
+function bootServer() {
+  try {
+    workerStart();
+  } catch (error) {
+    log('worker fifo not ready (' + error.message + '); retrying in 1s');
+    setTimeout(bootServer, 1000);
+    return;
+  }
+  workerSend('HELLO');
+  worker.helloWaiters.push(function() {
+    server.listen(listenPort, listenHost, function() {
+      log('listening on ' + listenHost + ':' + listenPort + ' as ' +
+          config.user + '; host key SHA256:' +
+          fingerprint(hostKeyObject.getPublicSSH()) + '; ' +
+          keys.length + ' authorized key(s)');
     });
-  } else {
-    child = cp.spawn(
-      config.shell,
-      command === null ? ['-l'] : ['-c', command],
-      { cwd: config.home, env: environment }
-    );
+  });
+  setTimeout(function() {
+    if (!worker.ready) {
+      log('worker did not answer HELLO; exiting for supervisor restart');
+      // Node 4.4's exit sweep can hang closing the fifo fds (uv_close);
+      // release them explicitly so the supervisor's restart loop resumes.
+      try { worker.reader.destroy(); } catch (ignored) {}
+      try { fs.closeSync(worker.fin); } catch (ignored) {}
+      try { fs.closeSync(worker.fout); } catch (ignored) {}
+      process.exit(1);
+    }
+  }, 5000);
+}
+
+function sessionOpened(session) {
+  if (session.watchdog) {
+    clearTimeout(session.watchdog);
+    session.watchdog = null;
   }
+  session.opened = true;
+  var base = config.workerRun;
+  try {
+    session.fin = fs.openSync(base + '/s' + session.seq + '.in', 'r+');
+  } catch (error) {
+    log('session stdin open failed: ' + error.message);
+    sessionFinished(session, 1);
+    return;
+  }
+  // Read-only open: when the session closes its write end the fifo returns
+  // real EOF and the reader ends; with r+ the server's own fd counts as a
+  // writer, EOF never arrives and the pending read wedges every later close.
+  // The open pairs with the session's "> s<seq>.out" writer open, which the
+  // worker launches before sending the OK frame that triggers this.
+  try {
+    session.fout = fs.openSync(base + '/s' + session.seq + '.out', 'r');
+  } catch (error) {
+    log('session stdout open failed: ' + error.message);
+  }
+  wireSession(session);
+}
+
+function wireSession(session) {
+  var stream = session.stream;
   stream.on('error', function(error) {
     log('channel error: ' + error.message);
   });
-  if (child.stdin) {
-    child.stdin.on('error', function() {});
-    stream.pipe(child.stdin, { end: false });
-    stream.on('end', function() {
-      try { child.stdin.end(); } catch (ignore) {}
+  stream.on('data', function(chunk) {
+    if (!session.fin || session.stdinClosed) return;
+    // Serialize writes into the FIFO; pause the channel while one is pending
+    // so a fast client cannot outrun the session's stdin buffer.
+    stream.pause();
+    fs.write(session.fin, chunk.toString('binary'), null, 'binary',
+        function(error) {
+      if (error) log('session stdin write: ' + error.message);
+      if (!session.stdinClosed) stream.resume();
     });
-  }
-  if (child.stdout) {
-    child.stdout.on('error', function() {});
-    child.stdout.pipe(stream, { end: false });
-  }
-  if (child.stderr) {
-    child.stderr.on('error', function() {});
-    if (stream.stderr) child.stderr.pipe(stream.stderr, { end: false });
-  }
-  child.on('error', function(error) {
-    log('child error: ' + error.message);
-    stream.exit(1);
-    stream.end();
   });
-  child.on('exit', function(code) {
-    stream.exit(code === null ? 1 : code);
-    setTimeout(function() { stream.end(); }, 50);
+  stream.on('end', function() {
+    log('dbg stream end seq=' + session.seq);
+    // Client EOF: drop our write side so the session sees stdin EOF.
+    if (session.fin && !session.stdinClosed) {
+      session.stdinClosed = true;
+      fs.close(session.fin, function() {});
+    }
   });
+  stream.on('finish', function() {
+    log('dbg stream finish seq=' + session.seq);
+  });
+  stream.on('close', function() {
+    log('dbg stream close seq=' + session.seq);
+    workerSend('KILL', session.seq);
+    log('dbg stream-close kill-sent seq=' + session.seq);
+    sessionCleanup(session);
+    log('dbg stream-close cleanup-done seq=' + session.seq);
+  });
+  if (session.fout) {
+    session.reader = fs.createReadStream(null, { fd: session.fout });
+    session.reader.on('data', function(chunk) {
+      log('dbg reader data seq=' + session.seq + ' bytes=' + chunk.length);
+    });
+    session.reader.on('end', function() {
+      log('dbg reader end seq=' + session.seq);
+      // Real EOF: no reads are pending, so the fd can be closed safely.
+      closeSessionFout(session);
+    });
+    session.reader.on('close', function() {
+      log('dbg reader close seq=' + session.seq);
+    });
+    session.reader.on('error', function(error) {
+      log('dbg reader error seq=' + session.seq + ': ' + error.message);
+    });
+    session.reader.pipe(stream, { end: false });
+  }
+}
+
+function sessionFinished(session, code) {
+  if (session.finished) return;
+  session.finished = true;
+  var stream = session.stream;
+  log('dbg exit-status seq=' + session.seq + ' code=' + code);
+  try { stream.exit(code); } catch (ignore) {}
+  log('dbg exit-status-done seq=' + session.seq);
+  setTimeout(function() {
+    log('dbg stream-end-timer seq=' + session.seq);
+    try {
+      if (stream.writable !== false) stream.end();
+    } catch (ignore) {}
+  }, 50);
+  // Let the output pipe drain buffered bytes, then release the session fds.
+  setTimeout(function() {
+    log('dbg cleanup-timer seq=' + session.seq);
+    sessionCleanup(session);
+  }, 300);
+}
+
+function closeSessionFout(session) {
+  session.readerEnded = true;
+  if (!session.fout || session.foutClosed) return;
+  session.foutClosed = true;
+  try { fs.closeSync(session.fout); } catch (ignore) {}
+  log('dbg fout closed seq=' + session.seq);
+}
+
+function sessionCleanup(session) {
+  if (session.cleaned) return;
+  session.cleaned = true;
+  log('dbg cleanup seq=' + session.seq);
+  if (session.watchdog) clearTimeout(session.watchdog);
+  if (session.fin && !session.stdinClosed) {
+    session.stdinClosed = true;
+    // Async close: a pending fifo write finishes first (drains or EPIPEs),
+    // and closeSync on this fd would wait on it.
+    try {
+      fs.close(session.fin, function(error) {
+        if (error) log('session fin close: ' + error.message);
+      });
+    } catch (ignore) {}
+  }
+  log('dbg cleanup fin-closed seq=' + session.seq);
+  // The output fd is closed by the reader's 'end' handler once the session
+  // closes its write end (real EOF). closeSync on a fd with a pending fifo
+  // read hangs forever, so cleanup never closes it directly unless that
+  // already happened; a session that never exits keeps its fd, which is the
+  // same leak class as its still-running process.
+  if (session.readerEnded) closeSessionFout(session);
+  log('dbg cleanup done seq=' + session.seq);
+  delete worker.sessions[session.seq];
+}
+
+function startCommand(stream, command, ptyInfo) {
+  var seq = ++worker.seq;
+  var session = {
+    seq: seq,
+    stream: stream,
+    opened: false,
+    finished: false,
+    cleaned: false,
+    stdinClosed: false,
+    readerEnded: false,
+    foutClosed: false,
+    fin: null,
+    fout: null,
+    reader: null,
+    watchdog: null
+  };
+  worker.sessions[seq] = session;
+  var commandB64 = command === null
+      ? ''
+      : new Buffer(command, 'utf8').toString('base64');
+  log('dbg session seq=' + seq + ' kind=' + (ptyInfo ? 'pty' : 'exec') +
+      ' command=' + (command === null ? '(login shell)' : command));
+  if (ptyInfo) {
+    workerSend('PTY', seq, ptyInfo.term || 'xterm',
+        ptyInfo.cols || 80, ptyInfo.rows || 24, commandB64);
+  } else {
+    workerSend('SH', seq, commandB64);
+  }
+  session.watchdog = setTimeout(function() {
+    if (!session.opened) {
+      log('session seq=' + seq + ' never started; worker may be dead');
+      process.exit(1);
+    }
+  }, 5000);
 }
 
 function handleSFTP(sftp) {
@@ -523,6 +748,14 @@ var server = new ssh2.Server({
         ' from=' + (client._sock ? client._sock.remoteAddress : 'unknown'));
     ctx.accept();
   }).on('ready', function() {
+    var sock = client._sock;
+    if (sock) {
+      sock.on('close', function() { log('dbg sock close'); });
+      sock.on('end', function() { log('dbg sock end'); });
+      sock.on('error', function(error) {
+        log('dbg sock error: ' + error.message);
+      });
+    }
     client.on('session', function(accept, reject) {
       var session = accept();
       session.on('error', function(error) {
@@ -576,6 +809,17 @@ server.on('error', function(error) {
   process.exit(1);
 });
 
+// Make the log (and its directory) readable for diagnosis: the TV's var/
+// directory is root 700, and the deploy runs here as root.
+if (config.log !== '-') {
+  try {
+    var logDir = path.dirname(config.log);
+    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, 0700);
+    fs.chmodSync(logDir, 0755);
+    fs.chmodSync(config.log, 0644);
+  } catch (ignore) {}
+}
+
 if (config.pidFile) {
   try {
     var pidDir = path.dirname(config.pidFile);
@@ -614,8 +858,4 @@ process.on('uncaughtException', function(error) {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-server.listen(listenPort, listenHost, function() {
-  log('listening on ' + listenHost + ':' + listenPort + ' as ' + config.user +
-      '; host key SHA256:' + fingerprint(hostKeyObject.getPublicSSH()) +
-      '; ' + keys.length + ' authorized key(s)');
-});
+bootServer();

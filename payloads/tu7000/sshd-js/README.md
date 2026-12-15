@@ -1,7 +1,8 @@
 # TU7000 pure-JS SSH daemon
 
-Status: host-tested; live deploy reached a listener once, then the process
-exited on the first remote exec. The current live service is stopped. See
+Status: live and persistent. The worker backend (below) executes all
+shell/exec/PTY; the service auto-starts at cold boot and SSH answers without
+a Remote PC run. Host suite green; cold-boot persistence verified. See
 [`docs/TU7000_PERSISTENCE_STATUS.md`](../../../docs/TU7000_PERSISTENCE_STATUS.md).
 
 This daemon exists because UEP blocks unsigned native code on the target,
@@ -18,6 +19,32 @@ implemented in JS:
 - no password, keyboard-interactive, certificate, or no-auth login;
 - no port forwarding, agent forwarding, X11, or tunnels;
 - logs to a file or stderr, never to the SSH channel.
+
+## Worker backend (Node 4.4 spawn abort)
+
+On the target's Node v4.4.3 / libuv 1.8.0, `child_process.spawn` aborts the
+process — `uv_close: Assertion '0' failed` (rc=134) — and the child never
+executes, so exec/PTY/SFTP/SCP would all die on the first remote command. The
+abort is in the shared libuv layer: `ProcessWrap` never calls
+`uv_process_init`, so the process handle type stays `UV_UNKNOWN` until
+`uv_spawn`, and `uv_close` then hits `default: assert(0)`. A fresh `Process`
+closed without spawning crashes too, and the child never runs — so the crash
+is sidestepped, not root-caused.
+
+`server.js` therefore drops `child_process` entirely and delegates all
+shell/exec/PTY to a **resident bash worker** (`ssh-exec-worker.sh`, started via
+`setsid /bin/bash -c` — the same executor path as the Route D root route) over
+control FIFOs (`ctrl.in`/`ctrl.out` plus a per-session `s<N>.in`/`s<N>.out`).
+The session stdout FIFO is opened `'r'` and its fds close only from the
+reader's `'end'` handler. `UV_THREADPOOL_SIZE=16` is set on the server and the
+route process; the worker's `quote()` wraps commands in single quotes so
+multi-command exec works. `start-sshd.sh` checks the worker FIFO
+(`ensure_worker`) and kills a stale supervisor before starting.
+
+This keeps `ssh2`'s external SSH contract unchanged — only the internal
+execution path differs — so the host suite (exec, PTY, login-shell PTY,
+exit-code propagation, SFTP, SCP both modes, auth rejection, SIGTERM) is the
+regression gate.
 
 ## Target constraints and key types
 
