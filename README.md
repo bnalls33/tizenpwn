@@ -175,10 +175,10 @@ Host-side prototype, not wired into the CLI and not live-installed:
   and SCP.
 
 The native memfd/loader path is blocked by UEP on this firmware. The current
-path is a pure-JS SSH daemon under the signed Node runtime; it is host-tested
-and reached a live listener once, but the live service is currently stopped.
-The live deploy, crash diagnosis, `cifs persist` installer, and boot
-persistence remain pending.
+path is a pure-JS SSH daemon under the signed Node runtime. The Node 4.4
+`child_process` spawn abort is sidestepped by a resident bash worker backend
+(see `payloads/tu7000/sshd-js/README.md`); the live service is deployed,
+answers SSH, and persists across cold boots.
 
 - Current status and resume commands:
   [`docs/TU7000_PERSISTENCE_STATUS.md`](docs/TU7000_PERSISTENCE_STATUS.md)

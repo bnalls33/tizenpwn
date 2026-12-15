@@ -2,6 +2,13 @@
 
 Status as of 2026-10-22: **paused mid-deploy; no service is running.**
 
+> **Update (Dec 2026):** the pause is resolved. The worker backend
+> (`payloads/tu7000/sshd-js/`) executes all shell/exec/PTY, the live service
+> is deployed and persistent, and cold-boot persistence is verified — SSH
+> answers without a Remote PC run. See `payloads/tu7000/sshd-js/README.md`
+> for the worker-backend details. The sections below are the historical
+> resume record.
+
 This document is the resume point. The existing one-shot `probe` and `command`
 routes are unchanged. No UEP or firmware change was made.
 
