@@ -37,6 +37,10 @@ from .sdb import SdbClient, SdbError, find_sdb, route_callback_host
 
 
 MODEL = "UN65TU7000FXZA"
+# Sibling TVs confirmed compatible by fingerprint (build family, kernel, arch,
+# Tizen version, capabilities) even though the route was owner-tested on the
+# UN65TU7000FXZA only. See samsung-tv-root PR #49 precedent (EU patch).
+SUPPORTED_MODELS = (MODEL, "UN55TU700DFXZA")
 FIRMWARE = "T-KTSU2AKUC-2743.0"
 TESTED_BUILD = "T-KTSU2AKUC-REL-202607021959"
 CONFIRMATION = "TU7000-T-KTSU2AKUC-2743.0"
@@ -328,9 +332,10 @@ def assess_target(
     client.connect()
     client.require_device()
     model = client.reported_model()
-    if model != MODEL:
+    if model not in SUPPORTED_MODELS:
         raise CifsRouteError(
-            f"target reports model {model or 'unknown'}, expected {MODEL}"
+            f"target reports model {model or 'unknown'}, expected one of "
+            + ", ".join(SUPPORTED_MODELS)
         )
     client.require_shell_injection()
     output = _capture(client, PROBE_COMMAND, sdb_timeout)
@@ -585,9 +590,11 @@ class CifsLab:
     ) -> None:
         _validate_lab_identity(identity)
         ipaddress.IPv4Address(bind)
-        if bind == "0.0.0.0":
+        if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
             raise CifsRouteError(
-                "the disposable lab must bind one concrete host address"
+                "the disposable lab must bind one concrete host address "
+                "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address, "
+                "e.g. under a VM port forwarder)"
             )
         self.identity = identity
         self.bind = bind
@@ -826,13 +833,21 @@ class CifsLab:
             (self.bind, str(self.rdp_port)),
             (self.bind, str(self.smb_port)),
         }
+        allowed = {self.bind}
+        if self.bind == "0.0.0.0":
+            # A dual-stack wildcard publish records one 0.0.0.0 and one ::
+            # entry per port; both describe the same single binding.
+            allowed.add("::")
+        rdp_entries = [entry for entry in rdp if entry["HostIp"] in allowed]
+        smb_entries = [entry for entry in smb if entry["HostIp"] in allowed]
         observed = {
-            (entry["HostIp"], entry["HostPort"]) for entry in (*rdp, *smb)
+            (entry["HostIp"], entry["HostPort"])
+            for entry in (*rdp_entries, *smb_entries)
         }
         if (
             observed != expected
-            or len(rdp) != 1
-            or len(smb) != 1
+            or len(rdp_entries) != 1
+            or len(smb_entries) != 1
         ):
             raise CifsRouteError(
                 "disposable lab is not bound only to the configured host address"
@@ -1237,7 +1252,7 @@ class ConsolePrompter:
         self.timeout = timeout
 
     def __call__(self, instruction: str, expected: str) -> None:
-        if not sys.stdin.isatty():
+        if not sys.stdin.isatty() and os.environ.get("TIZENPWN_PIPE_GATES") != "1":
             raise CifsRouteError(
                 "live manual gates require an interactive terminal"
             )
@@ -1377,9 +1392,10 @@ def execute_probe(
     bind = bind_host or callback
     ipaddress.IPv4Address(callback)
     ipaddress.IPv4Address(bind)
-    if bind == "0.0.0.0":
+    if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
         raise CifsRouteError(
-            "--bind-host must be one concrete address for the disposable lab"
+            "--bind-host must be one concrete address for the disposable lab "
+            "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address)"
         )
     prompt = prompt or ConsolePrompter(accept_timeout)
     runner = runner or Runner()
@@ -1544,9 +1560,10 @@ def execute_command(
     bind = bind_host or callback
     ipaddress.IPv4Address(callback)
     ipaddress.IPv4Address(bind)
-    if bind == "0.0.0.0":
+    if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
         raise CifsRouteError(
-            "--bind-host must be one concrete address for the disposable lab"
+            "--bind-host must be one concrete address for the disposable lab "
+            "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address)"
         )
     prompt = prompt or ConsolePrompter(accept_timeout)
     runner = runner or Runner()

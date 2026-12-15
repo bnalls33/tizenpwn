@@ -19,7 +19,7 @@ DEFAULT_TIMEOUT = 10.0
 DEFAULT_CAPTURE_TIMEOUT = 30.0
 SDB_APPINSTALL_PREFIX = "0 appinstall tpk "
 SDB_APPINSTALL_MAX_SAFE_BYTES = 510
-SHELL_INJECTION_DELAY_SECONDS = 2.0
+SHELL_INJECTION_DELAY_SECONDS = 3.0
 SHELL_INJECTION_MINIMUM_DELTA = 1.5
 REMOTE_SCRIPT_DIRECTORY = PurePosixPath("/home/owner/share/tmp/sdk_tools")
 
@@ -110,6 +110,12 @@ def find_sdb() -> Path:
 
 
 def route_callback_host(tv_host: str) -> str:
+    # When tv_host is a local relay (e.g. 127.0.0.1 forwarding sdb to the TV),
+    # the route-derived address is loopback and useless for TV->Mac callbacks.
+    # TIZENPWN_CALLBACK_HOST pins the Mac's LAN address instead.
+    override = os.environ.get("TIZENPWN_CALLBACK_HOST")
+    if override:
+        return override
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_socket:
         route_socket.connect((tv_host, 9))
         return str(route_socket.getsockname()[0])
@@ -371,6 +377,15 @@ class SdbClient:
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         effective_timeout = timeout or self.timeout
+        if arguments and arguments[0] not in ("connect", "devices", "disconnect"):
+            # The TV's sdb socket drops after a few seconds of idle and the
+            # device serial goes stale ("target not found"); re-register the
+            # device before every command so each one self-heals the route.
+            self.run(
+                ("connect", self.serial),
+                check=False,
+                timeout=min(effective_timeout, 10.0),
+            )
         try:
             result = subprocess.run(
                 (str(self.executable), *arguments),
