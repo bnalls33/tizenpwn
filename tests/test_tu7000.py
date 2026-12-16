@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import io
+import json
 import socket
 import threading
 from pathlib import Path, PurePosixPath
@@ -16,6 +18,7 @@ from tizenpwn.tu7000 import (
     AgentServer,
     CifsRouteError,
     CifsRunIdentity,
+    RunnerResult,
     agent_code,
     assess_target,
     classify_uid0_once,
@@ -138,11 +141,27 @@ def test_exact_target_assessment_verifies_reviewed_artifacts() -> None:
 
 
 def test_assessment_rejects_another_model_before_live_work() -> None:
-    with pytest.raises(CifsRouteError, match="expected UN65TU7000FXZA"):
+    with pytest.raises(
+        CifsRouteError,
+        match=r"expected one of UN65TU7000FXZA, UN55TU700DFXZA",
+    ):
         assess_target(
             "192.0.2.10",
             client=FakeClient(model="GQ55Q60TGUXZG"),
         )
+
+
+def test_assessment_accepts_the_fingerprint_sibling() -> None:
+    # UN55TU700DFXZA is the fingerprint-confirmed sibling recorded in
+    # SUPPORTED_MODELS (build family, kernel, arch, Tizen version,
+    # capabilities); the route accepts it and the assessment reports the
+    # sibling model, not the pinned one.
+    assessment = assess_target(
+        "192.0.2.10",
+        client=FakeClient(model="UN55TU700DFXZA"),
+    )
+    assert assessment.model == "UN55TU700DFXZA"
+    assert all(artifact.verified for artifact in assessment.artifacts)
 
 
 def test_assessment_rejects_artifact_hash_mismatch() -> None:
@@ -313,3 +332,143 @@ def test_cifs_lab_accepts_an_agent_identity() -> None:
     )
 
     assert lab.identity.password == identity.password
+
+
+class PublishInspectRunner:
+    """Fake Runner whose `docker inspect` returns the given port map."""
+
+    def __init__(self, ports: dict) -> None:
+        self.ports = ports
+
+    def run(self, arguments, *, timeout, check=True, input_text=None):
+        return RunnerResult(
+            returncode=0,
+            stdout=json.dumps([{"NetworkSettings": {"Ports": self.ports}}]),
+            stderr="",
+        )
+
+
+def make_lab(bind: str, ports: dict, monkeypatch, *, allow_any_bind: bool):
+    if allow_any_bind:
+        monkeypatch.setenv("TIZENPWN_ALLOW_ANY_BIND", "1")
+    else:
+        monkeypatch.delenv("TIZENPWN_ALLOW_ANY_BIND", raising=False)
+    return tu7000.CifsLab(
+        fresh_identity(),
+        bind=bind,
+        rdp_port=3389,
+        smb_port=445,
+        runner=PublishInspectRunner(ports),
+    )
+
+
+def test_publish_accepts_a_dual_stack_wildcard(monkeypatch) -> None:
+    # The documented dual-stack shape — one 0.0.0.0 and one :: entry per
+    # port describe the same single binding and must normalise to one.
+    ports = {
+        "3389/tcp": [
+            {"HostIp": "0.0.0.0", "HostPort": "3389"},
+            {"HostIp": "::", "HostPort": "3389"},
+        ],
+        "445/tcp": [
+            {"HostIp": "0.0.0.0", "HostPort": "445"},
+            {"HostIp": "::", "HostPort": "445"},
+        ],
+    }
+    lab = make_lab("0.0.0.0", ports, monkeypatch, allow_any_bind=True)
+    lab._require_exact_publish()
+
+
+def test_publish_dedupes_duplicate_wildcard_entries(monkeypatch) -> None:
+    ports = {
+        "3389/tcp": [
+            {"HostIp": "0.0.0.0", "HostPort": "3389"},
+            {"HostIp": "0.0.0.0", "HostPort": "3389"},
+        ],
+        "445/tcp": [{"HostIp": "0.0.0.0", "HostPort": "445"}],
+    }
+    lab = make_lab("0.0.0.0", ports, monkeypatch, allow_any_bind=True)
+    lab._require_exact_publish()
+
+
+def test_publish_rejects_a_foreign_address(monkeypatch) -> None:
+    ports = {
+        "3389/tcp": [{"HostIp": "192.0.2.9", "HostPort": "3389"}],
+        "445/tcp": [{"HostIp": "192.0.2.9", "HostPort": "445"}],
+    }
+    lab = make_lab("0.0.0.0", ports, monkeypatch, allow_any_bind=True)
+    with pytest.raises(CifsRouteError, match="configured host address"):
+        lab._require_exact_publish()
+
+
+def test_publish_accepts_a_concrete_bind() -> None:
+    ports = {
+        "3389/tcp": [{"HostIp": "192.0.2.10", "HostPort": "3389"}],
+        "445/tcp": [{"HostIp": "192.0.2.10", "HostPort": "445"}],
+    }
+    lab = tu7000.CifsLab(
+        fresh_identity(),
+        bind="192.0.2.10",
+        rdp_port=3389,
+        smb_port=445,
+        runner=PublishInspectRunner(ports),
+    )
+    lab._require_exact_publish()
+
+
+def test_publish_rejects_a_wrong_port() -> None:
+    ports = {
+        "3389/tcp": [{"HostIp": "192.0.2.10", "HostPort": "3390"}],
+        "445/tcp": [{"HostIp": "192.0.2.10", "HostPort": "445"}],
+    }
+    lab = tu7000.CifsLab(
+        fresh_identity(),
+        bind="192.0.2.10",
+        rdp_port=3389,
+        smb_port=445,
+        runner=PublishInspectRunner(ports),
+    )
+    with pytest.raises(CifsRouteError, match="configured host address"):
+        lab._require_exact_publish()
+
+
+def test_cifs_lab_rejects_wildcard_bind_without_the_escape(monkeypatch) -> None:
+    monkeypatch.delenv("TIZENPWN_ALLOW_ANY_BIND", raising=False)
+    with pytest.raises(CifsRouteError, match="concrete host address"):
+        tu7000.CifsLab(
+            fresh_identity(), bind="0.0.0.0", rdp_port=3389, smb_port=445
+        )
+
+
+def test_cifs_lab_accepts_wildcard_bind_with_the_escape(monkeypatch, capsys) -> None:
+    # The escape hatch is allowed but never silent.
+    monkeypatch.setenv("TIZENPWN_ALLOW_ANY_BIND", "1")
+    lab = tu7000.CifsLab(
+        fresh_identity(), bind="0.0.0.0", rdp_port=3389, smb_port=445
+    )
+    assert lab.bind == "0.0.0.0"
+    assert "TIZENPWN_ALLOW_ANY_BIND=1" in capsys.readouterr().out
+
+
+def test_console_prompter_requires_a_tty_without_the_escape(monkeypatch) -> None:
+    monkeypatch.delenv("TIZENPWN_PIPE_GATES", raising=False)
+    monkeypatch.setattr(tu7000.sys, "stdin", io.StringIO(""))
+    with pytest.raises(CifsRouteError, match="interactive terminal"):
+        tu7000.ConsolePrompter(timeout=1.0)("Gate one", "READY")
+
+
+def test_console_prompter_pipe_gates_warn_once(monkeypatch, capsys) -> None:
+    # TIZENPWN_PIPE_GATES downgrades the interactive guarantee; the warning
+    # is printed once per prompter, not per gate.
+    monkeypatch.setenv("TIZENPWN_PIPE_GATES", "1")
+    monkeypatch.setattr(tu7000.sys, "stdin", io.StringIO("READY\nREADY\n"))
+    monkeypatch.setattr(
+        tu7000.select,
+        "select",
+        lambda fds, w, x, t: (list(fds), [], []),
+    )
+    prompter = tu7000.ConsolePrompter(timeout=1.0)
+    prompter("Gate one", "READY")
+    prompter("Gate two", "READY")
+    output = capsys.readouterr().out
+    assert output.count("WARNING: TIZENPWN_PIPE_GATES=1") == 1

@@ -19,6 +19,11 @@ DEFAULT_TIMEOUT = 10.0
 DEFAULT_CAPTURE_TIMEOUT = 30.0
 SDB_APPINSTALL_PREFIX = "0 appinstall tpk "
 SDB_APPINSTALL_MAX_SAFE_BYTES = 510
+# The control-vs-delayed delta is the shell-execution proof. Raised from 2 s
+# to 3 s after measuring on the UN55TU700DFXZA behind the VM port forwarder:
+# the sdb relay's jitter made the 2 s delta unreliable, and 3 s was observed
+# stable there (commit 2418316). Keep test_sdb.py's assertion in step with
+# this constant.
 SHELL_INJECTION_DELAY_SECONDS = 3.0
 SHELL_INJECTION_MINIMUM_DELTA = 1.5
 REMOTE_SCRIPT_DIRECTORY = PurePosixPath("/home/owner/share/tmp/sdk_tools")
@@ -119,6 +124,20 @@ def route_callback_host(tv_host: str) -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route_socket:
         route_socket.connect((tv_host, 9))
         return str(route_socket.getsockname()[0])
+
+
+def sdb_subcommand(arguments: tuple[str, ...]) -> str | None:
+    # The subcommand sits after an optional "-s <serial>" pair, so
+    # ("-s", serial, "disconnect") is recognised as disconnect instead of
+    # being misread as a command that needs the stale-serial self-heal.
+    if len(arguments) >= 3 and arguments[0] == "-s":
+        return arguments[2]
+    return arguments[0] if arguments else None
+
+
+def sdb_target_not_found(result: subprocess.CompletedProcess[str]) -> bool:
+    output = (result.stdout or "") + (result.stderr or "")
+    return "target not found" in output.lower()
 
 
 def command_failure(
@@ -377,30 +396,46 @@ class SdbClient:
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         effective_timeout = timeout or self.timeout
-        if arguments and arguments[0] not in ("connect", "devices", "disconnect"):
+        result = self._invoke(arguments, effective_timeout)
+        subcommand = sdb_subcommand(arguments)
+        if (
+            subcommand not in ("connect", "devices", "disconnect")
+            and sdb_target_not_found(result)
+        ):
             # The TV's sdb socket drops after a few seconds of idle and the
             # device serial goes stale ("target not found"); re-register the
-            # device before every command so each one self-heals the route.
+            # device and retry the command once so each one self-heals the
+            # route. Retry-on-failure rather than connect-before-every-call:
+            # the happy path pays no extra spawn and run() carries no hidden
+            # side effect. connect/disconnect/devices never self-heal — they
+            # are the route's own management commands.
             self.run(
                 ("connect", self.serial),
                 check=False,
                 timeout=min(effective_timeout, 10.0),
             )
+            result = self._invoke(arguments, effective_timeout)
+        if check and result.returncode != 0:
+            raise SdbError(command_failure("sdb", result))
+        return result
+
+    def _invoke(
+        self,
+        arguments: tuple[str, ...],
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
         try:
-            result = subprocess.run(
+            return subprocess.run(
                 (str(self.executable), *arguments),
                 text=True,
                 capture_output=True,
-                timeout=effective_timeout,
+                timeout=timeout,
                 check=False,
             )
         except subprocess.TimeoutExpired as error:
             raise SdbError(
-                f"sdb command timed out after {effective_timeout:g}s"
+                f"sdb command timed out after {timeout:g}s"
             ) from error
-        if check and result.returncode != 0:
-            raise SdbError(command_failure("sdb", result))
-        return result
 
 
 def _completed_output(result: subprocess.CompletedProcess[str]) -> str:

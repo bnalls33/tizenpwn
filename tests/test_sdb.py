@@ -7,7 +7,12 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from tizenpwn import sdb as sdb_module
-from tizenpwn.sdb import SdbClient, SdbError, build_shell_injection
+from tizenpwn.sdb import (
+    SdbClient,
+    SdbError,
+    build_shell_injection,
+    route_callback_host,
+)
 
 
 def test_shell_injection_round_trip() -> None:
@@ -91,7 +96,13 @@ def test_require_shell_injection_accepts_closed_transport(monkeypatch) -> None:
     client.require_shell_injection()
 
     assert len(injections) == 2
-    assert injections == ["/bin/true", "/bin/sleep 2"]
+    # Tie the delayed probe to the constant (3 s since commit 2418316 —
+    # the sdb relay's jitter made the 2 s delta unreliable on this TV), so
+    # the test stays in step if the constant changes again.
+    assert injections == [
+        "/bin/true",
+        f"/bin/sleep {sdb_module.SHELL_INJECTION_DELAY_SECONDS:g}",
+    ]
 
 
 def test_require_shell_injection_rejects_missing_delay(monkeypatch) -> None:
@@ -207,3 +218,64 @@ def test_capture_timeout_surfaces_injection_failure(monkeypatch) -> None:
             bind_host="127.0.0.1",
             timeout=0.01,
         )
+
+
+def test_run_self_heals_a_stale_serial_with_one_connect(monkeypatch) -> None:
+    client = SdbClient(Path("sdb"), "192.0.2.50")
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(command, **kwargs):
+        arguments = tuple(command[1:])
+        calls.append(arguments)
+        if arguments[0] == "-s" and len(calls) == 1:
+            return subprocess.CompletedProcess(command, 1, "", "target not found\n")
+        return subprocess.CompletedProcess(command, 0, "ok\n", "")
+
+    monkeypatch.setattr(sdb_module.subprocess, "run", fake_run)
+
+    result = client.run(("-s", client.serial, "shell", "id"), check=True)
+
+    # The stale serial triggers exactly one re-registration, then the
+    # command itself is retried once — the happy path pays nothing.
+    assert calls == [
+        ("-s", client.serial, "shell", "id"),
+        ("connect", client.serial),
+        ("-s", client.serial, "shell", "id"),
+    ]
+    assert result.returncode == 0
+
+
+def test_run_never_connects_for_excluded_subcommands(monkeypatch) -> None:
+    client = SdbClient(Path("sdb"), "192.0.2.50")
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(tuple(command[1:]))
+        return subprocess.CompletedProcess(command, 1, "", "target not found\n")
+
+    monkeypatch.setattr(sdb_module.subprocess, "run", fake_run)
+
+    # The exclusion checks the subcommand position after an optional
+    # "-s <serial>" pair: ("-s", serial, "disconnect") is disconnect, not
+    # a command needing the self-heal (arguments[0] would misread it).
+    client.run(("-s", client.serial, "disconnect"), check=False)
+    client.run(("devices",), check=False)
+    client.run(("connect", client.serial), check=False)
+
+    assert calls == [
+        ("-s", client.serial, "disconnect"),
+        ("devices",),
+        ("connect", client.serial),
+    ]
+
+
+def test_route_callback_host_override_wins(monkeypatch) -> None:
+    monkeypatch.setenv("TIZENPWN_CALLBACK_HOST", "10.0.0.5")
+    assert route_callback_host("127.0.0.1") == "10.0.0.5"
+
+
+def test_route_callback_host_falls_back_to_the_route(monkeypatch) -> None:
+    monkeypatch.delenv("TIZENPWN_CALLBACK_HOST", raising=False)
+    # A UDP "connect" to loopback sets the peer without sending anything,
+    # so getsockname() is the local routable address — deterministic here.
+    assert route_callback_host("127.0.0.1") == "127.0.0.1"

@@ -206,6 +206,8 @@ supported target for the next gate.
   `HostKeyAlgorithms=+ssh-rsa`.
 - Ed25519 client keys did not authenticate with this stack. RSA client keys
   need `PubkeyAcceptedAlgorithms=+ssh-rsa`; ECDSA works without it.
-- PTY sessions are fixed at approximately 80x24 because `script` owns the PTY;
-  window-change requests are accepted but not resized.
+- PTY sessions start at approximately 80x24; `window-change` requests are
+  relayed end to end (the server writes a `RESIZE` frame and the session's
+  resize reader applies `stty` to the PTY), verified mid-session over real
+  SSH (`24 80` → `40 100`).
 - No UEP change, firmware flash, or Samsung binary modification was made.

@@ -1,11 +1,13 @@
 """TU7000 T-KTSU2AKUC-2743.0 Remote PC/CIFS one-shot root route.
 
-This route is bound to one owner-observed target: an UN65TU7000FXZA running
-build T-KTSU2AKUC-REL-202607021959 (release T-KTSU2AKUC-2743.0). It uses the
-SDB package-name foothold only for read-only assessment and for the two-push
+This route is bound to owner-observed targets on the T-KTSU2AKUC-2743.0
+family: an UN65TU7000FXZA running build T-KTSU2AKUC-REL-202607021959
+(release T-KTSU2AKUC-2743.0), plus the fingerprint-confirmed sibling
+UN55TU700DFXZA — see SUPPORTED_MODELS for the evidence. It uses the SDB
+package-name foothold only for read-only assessment and for the two-push
 UID-0 classifier. Root command execution comes from the reviewed Remote PC
-privileged CIFS helper on the TV; it is triggered by one manual Shared Folder
-action in an RDP session against a disposable host lab.
+privileged CIFS helper on the TV; it is triggered by one manual Shared
+Folder action in an RDP session against a disposable host lab.
 """
 
 from __future__ import annotations
@@ -333,9 +335,10 @@ def assess_target(
     client.require_device()
     model = client.reported_model()
     if model not in SUPPORTED_MODELS:
+        expected = ", ".join(SUPPORTED_MODELS)
         raise CifsRouteError(
-            f"target reports model {model or 'unknown'}, expected one of "
-            + ", ".join(SUPPORTED_MODELS)
+            f"target reports model {model or 'unknown'}, "
+            f"expected one of {expected}"
         )
     client.require_shell_injection()
     output = _capture(client, PROBE_COMMAND, sdb_timeout)
@@ -577,6 +580,25 @@ def rdp_protocol_selftest(address: str, port: int) -> None:
         )
 
 
+def _require_concrete_bind(bind: str, subject: str) -> None:
+    # The "bind one concrete host address" invariant keeps a lab VM from
+    # being published on every interface. TIZENPWN_ALLOW_ANY_BIND=1 is the
+    # documented escape hatch for the disposable RDP/SMB lab (e.g. under a
+    # VM port forwarder); when it is used, say so loudly so the downgrade
+    # is never silent.
+    if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
+        raise CifsRouteError(
+            f"{subject} must bind one concrete host address "
+            "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address, "
+            "e.g. under a VM port forwarder)"
+        )
+    if bind == "0.0.0.0":
+        print(
+            "WARNING: TIZENPWN_ALLOW_ANY_BIND=1 — the disposable lab is "
+            "published on any address"
+        )
+
+
 class CifsLab:
     def __init__(
         self,
@@ -590,12 +612,7 @@ class CifsLab:
     ) -> None:
         _validate_lab_identity(identity)
         ipaddress.IPv4Address(bind)
-        if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
-            raise CifsRouteError(
-                "the disposable lab must bind one concrete host address "
-                "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address, "
-                "e.g. under a VM port forwarder)"
-            )
+        _require_concrete_bind(bind, "the disposable lab")
         self.identity = identity
         self.bind = bind
         self.rdp_port = rdp_port
@@ -829,25 +846,28 @@ class CifsLab:
             raise CifsRouteError(
                 "cannot verify disposable lab port bindings"
             ) from error
-        expected = {
-            (self.bind, str(self.rdp_port)),
-            (self.bind, str(self.smb_port)),
-        }
-        allowed = {self.bind}
-        if self.bind == "0.0.0.0":
-            # A dual-stack wildcard publish records one 0.0.0.0 and one ::
-            # entry per port; both describe the same single binding.
-            allowed.add("::")
-        rdp_entries = [entry for entry in rdp if entry["HostIp"] in allowed]
-        smb_entries = [entry for entry in smb if entry["HostIp"] in allowed]
-        observed = {
-            (entry["HostIp"], entry["HostPort"])
-            for entry in (*rdp_entries, *smb_entries)
-        }
+
+        def normalised(entries) -> set:
+            # A dual-stack wildcard publish (bind 0.0.0.0) records one
+            # 0.0.0.0 and one :: entry per port; both describe the same
+            # single binding. Normalise :: onto the configured bind, keep
+            # only entries on that bind, and dedupe by port so a wildcard
+            # publish yields exactly one entry per service instead of two.
+            seen = set()
+            for entry in entries:
+                host_ip = entry["HostIp"]
+                if host_ip == "::" and self.bind == "0.0.0.0":
+                    host_ip = self.bind
+                if host_ip != self.bind:
+                    continue
+                seen.add((host_ip, entry["HostPort"]))
+            return seen
+
+        rdp_observed = normalised(rdp)
+        smb_observed = normalised(smb)
         if (
-            observed != expected
-            or len(rdp_entries) != 1
-            or len(smb_entries) != 1
+            rdp_observed != {(self.bind, str(self.rdp_port))}
+            or smb_observed != {(self.bind, str(self.smb_port))}
         ):
             raise CifsRouteError(
                 "disposable lab is not bound only to the configured host address"
@@ -1248,13 +1268,31 @@ class AgentServer:
 
 
 class ConsolePrompter:
+    """Prompt for the live manual gates on stdin.
+
+    Each gate exists so a human performs one action against the TV, so an
+    interactive terminal is required to keep that guarantee. TIZENPWN_PIPE_GATES=1
+    downgrades the guarantee — piped stdin lets the confirmations be produced
+    mechanically — and prints a warning once so the downgrade is never
+    silent.
+    """
+
     def __init__(self, timeout: float = DEFAULT_ACCEPT_TIMEOUT) -> None:
         self.timeout = timeout
+        self._pipe_warning = False
 
     def __call__(self, instruction: str, expected: str) -> None:
-        if not sys.stdin.isatty() and os.environ.get("TIZENPWN_PIPE_GATES") != "1":
+        piped = not sys.stdin.isatty()
+        if piped and os.environ.get("TIZENPWN_PIPE_GATES") != "1":
             raise CifsRouteError(
-                "live manual gates require an interactive terminal"
+                "live manual gates require an interactive terminal "
+                "(TIZENPWN_PIPE_GATES=1 downgrades this to a pipe)"
+            )
+        if piped and not self._pipe_warning:
+            self._pipe_warning = True
+            print(
+                "WARNING: TIZENPWN_PIPE_GATES=1 — manual gates are driven "
+                "from a pipe, not an interactive terminal"
             )
         print(instruction)
         print(f"Type exactly: {expected}")
@@ -1392,11 +1430,7 @@ def execute_probe(
     bind = bind_host or callback
     ipaddress.IPv4Address(callback)
     ipaddress.IPv4Address(bind)
-    if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
-        raise CifsRouteError(
-            "--bind-host must be one concrete address for the disposable lab "
-            "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address)"
-        )
+    _require_concrete_bind(bind, "--bind-host for the disposable lab")
     prompt = prompt or ConsolePrompter(accept_timeout)
     runner = runner or Runner()
     client = client or SdbClient(find_sdb(), tv_host, timeout=sdb_timeout)
@@ -1560,11 +1594,7 @@ def execute_command(
     bind = bind_host or callback
     ipaddress.IPv4Address(callback)
     ipaddress.IPv4Address(bind)
-    if bind == "0.0.0.0" and os.environ.get("TIZENPWN_ALLOW_ANY_BIND") != "1":
-        raise CifsRouteError(
-            "--bind-host must be one concrete address for the disposable lab "
-            "(set TIZENPWN_ALLOW_ANY_BIND=1 to publish on any address)"
-        )
+    _require_concrete_bind(bind, "--bind-host for the disposable lab")
     prompt = prompt or ConsolePrompter(accept_timeout)
     runner = runner or Runner()
     client = client or SdbClient(find_sdb(), tv_host, timeout=sdb_timeout)
