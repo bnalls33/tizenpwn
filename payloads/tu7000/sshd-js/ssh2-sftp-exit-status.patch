@@ -1,0 +1,24 @@
+diff -ru stock/ssh2/lib/server.js vend/ssh2/lib/server.js
+--- stock/ssh2/lib/server.js	2026-12-16 00:57:42
++++ vend/ssh2/lib/server.js	2026-12-16 00:57:35
+@@ -869,6 +869,20 @@
+             });
+             channel.pipe(sftp).pipe(channel);
+ 
++            // Local patch (sshd-js): expose the SFTP channel and send
++            // exit-status 0 after a clean close. Upstream 0.8.9 closes the
++            // channel without exit-status, so modern scp transfers the file
++            // but exits 1. The channel's own 'end' (client EOF) fires while
++            // the channel is still open; sftp's 'end'/'close' events fire
++            // after the pipe teardown has moved the channel to closing/closed.
++            sftp.channel = channel;
++            channel.once('end', function() {
++              if (channel.writable
++                  && channel.outgoing
++                  && channel.outgoing.state === 'open')
++                channel.exit(0);
++            });
++
+             return sftp;
+           } else
+             return channel;

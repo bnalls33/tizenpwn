@@ -6,3 +6,4 @@
 /build/
 *.pyc
 /evidence/
+/payloads/tu7000/sshd-js/node_modules/

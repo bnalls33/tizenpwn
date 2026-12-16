@@ -40,7 +40,7 @@ WUSER=${SSH_WORKER_USER:-root}
 [ -d "$WD" ] || WD="$RUN"
 mkdir -p "$RUN" 2>/dev/null || exit 1
 cd "$RUN" || exit 1
-rm -f ctrl.in ctrl.out worker.pid s*.in s*.out s*.pid s*.rs
+rm -f ctrl.in ctrl.out worker.pid s*.in s*.out s*.pid s*.rs s*.btime
 mkfifo -m 600 ctrl.in ctrl.out || exit 1
 exec 8<>ctrl.in
 exec 9<>ctrl.out
@@ -58,18 +58,20 @@ cleanup() {
         [ -n "$sp" ] && kill -9 -- "-$sp" 2>/dev/null
     done
     rm -f "$RUN/ctrl.in" "$RUN/ctrl.out" "$RUN/worker.pid" \
-        "$RUN"/s*.in "$RUN"/s*.out "$RUN"/s*.pid "$RUN"/s*.rs
+        "$RUN"/s*.in "$RUN"/s*.out "$RUN"/s*.pid "$RUN"/s*.rs \
+        "$RUN"/s*.btime
     exit 0
 }
 trap 'cleanup' TERM INT HUP
 trap cleanup EXIT
 printf '%s\n' "$$" > worker.pid
 printf 'READY\t%s\t%s\t%s\n' "$(id -u)" "$(id -g)" "$$" >&9
-# quote <string>: single-quote it for /bin/sh, escaping embedded quotes.
-# The wrapping quotes are mandatory: an unwrapped command string would let
-# the outer shell split it at the first space/semicolon and exec would run
-# only the first word.
-quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# quote <string>: bash-quoted form, re-parsed as ONE word whatever the
+# command contains. printf '%q' does the escaping — one less subprocess per
+# session start than the old sed pipeline. The quoting is mandatory: an
+# unwrapped command string would let the outer shell split it at the first
+# space/semicolon and exec would run only the first word.
+quote() { printf '%q' "$1"; }
 start_session() {
     # start_session <seq> <PTY|SH> <command|''> <term> <cols> <rows>
     seq=$1 mode=$2 cmd=$3 term=$4 cols=$5 rows=$6
@@ -123,18 +125,34 @@ done ) & "
         # and a relayed signal can take out the whole tree (script + child,
         # bash + children, the resize reader).
         set -m
+        # Pre-open both session fifos (r+ never waits for a peer) so the
+        # child's redirect opens resolve instantly and the OK frame means
+        # "redirects exist" — the server's subsequent opens cannot wedge the
+        # event loop on a missing peer. The container's copies retire right
+        # after OK; the child drops its inherited copies too (7>&- 8>&-): an
+        # inherited r+ fd on s<seq>.in is a live write side, so the session's
+        # stdin would never see the server's EOF and scp -t would hang on the
+        # closed channel waiting for input that is already done.
+        exec 7<>"$RUN/s$seq.in"
+        exec 8<>"$RUN/s$seq.out"
         if [ "$mode" = PTY ]; then
             # r+ so this open never waits for a peer; the container writes the
             # reader's 'q' here once the session exits.
             exec 6<>"$RUN/s$seq.rs"
             env SHELL="$SHELL_BIN" "$SCRIPT_BIN" -q -e -c "$inner" /dev/null \
-                < "$RUN/s$seq.in" > "$RUN/s$seq.out" 2>&1 &
+                < "$RUN/s$seq.in" > "$RUN/s$seq.out" 2>&1 7>&- 8>&- &
         else
-            /bin/bash -c "$run" < "$RUN/s$seq.in" > "$RUN/s$seq.out" 2>&1 &
+            /bin/bash -c "$run" < "$RUN/s$seq.in" > "$RUN/s$seq.out" 2>&1 7>&- 8>&- &
         fi
         spid=$!
         printf '%s\n' "$spid" > "$RUN/s$seq.pid"
+        # Group start time (field 22 of /proc/stat): KILL/SIG/RESIZE re-check
+        # it, so a stale pid file plus pid reuse cannot signal (or resize) an
+        # unrelated group as root. Empty where /proc is absent — the host
+        # test runs on macOS, where the check degrades to kill -0 alone.
+        awk '{print $22}' "/proc/$spid/stat" > "$RUN/s$seq.btime" 2>/dev/null || :
         printf 'OK\t%s\t%s\n' "$seq" "$mode" >&9
+        exec 7>&- 8>&-
         wait "$spid" 2>/dev/null
         printf 'EXIT\t%s\t%s\n' "$seq" "$?" >&9
         if [ "$mode" = PTY ]; then
@@ -142,11 +160,35 @@ done ) & "
             exec 6>&- 2>/dev/null || :
             rm -f "$RUN/s$seq.rs"
         fi
-        rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid"
+        rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid" \
+            "$RUN/s$seq.btime"
     ) &
     return 0
 }
+# session_alive <seq>: true when s<seq>.pid names a live process AND the
+# group's recorded start time still matches (the pid-reuse check; empty
+# btime files degrade to kill -0 alone, e.g. the macOS host test). Sets
+# $sp for the caller's signal/kill.
+session_alive() {
+    sp=$(cat "$RUN/s$1.pid" 2>/dev/null)
+    [ -n "$sp" ] || return 1
+    kill -0 "$sp" 2>/dev/null || return 1
+    bt=$(cat "$RUN/s$1.btime" 2>/dev/null)
+    now=$(awk '{print $22}' "/proc/$sp/stat" 2>/dev/null)
+    if [ -n "$bt" ] && [ -n "$now" ] && [ "$bt" != "$now" ]; then
+        return 1
+    fi
+    return 0
+}
 while IFS=$'\t' read -r kind seq a b c d <&8 || [ -n "$kind" ]; do
+    # seq is interpolated into file paths; ctrl.in is root-0600 so this is
+    # not exploitable today, but the guard removes the path-traversal class
+    # entirely. HELLO/QUIT carry no seq.
+    if [ "$kind" != HELLO ] && [ "$kind" != QUIT ]; then
+        case "$seq" in
+        ''|*[!0-9]*) printf 'ERR\t%s\tinvalid seq\n' "$seq" >&9; continue ;;
+        esac
+    fi
     case "$kind" in
     HELLO)
         printf 'READY\t%s\t%s\t%s\n' "$(id -u)" "$(id -g)" "$$" >&9
@@ -163,10 +205,11 @@ while IFS=$'\t' read -r kind seq a b c d <&8 || [ -n "$kind" ]; do
         # Relay of a window-change request: cols/rows for a running PTY
         # session, written to its resize fifo (the session's reader applies
         # stty). Only while the session lives — an open for write would
-        # otherwise wait for a reader that is gone. kill -0: portable (the
-        # host test runs on macOS, which has no /proc).
-        sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)
-        if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null; then
+        # otherwise wait for a reader that is gone. NOTE: this single worker
+        # loop writing the fifo cannot block today only because the session
+        # container holds fd 6 on s<seq>.rs for the session's whole life;
+        # closing that fd earlier would wedge the dispatcher here.
+        if session_alive "$seq"; then
             printf '%s %s\n' "$a" "$b" >"$RUN/s$seq.rs" 2>/dev/null || :
         fi
         ;;
@@ -174,15 +217,19 @@ while IFS=$'\t' read -r kind seq a b c d <&8 || [ -n "$kind" ]; do
         # Relay of an SSH signal request: to the session's process group, so
         # the whole tree (script + child, bash + children) gets it. The name
         # is validated — kill -s takes a bare alnum name (SIGINT or INT).
-        sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)
-        case "$a" in
-        ''|*[!A-Za-z0-9]*) : ;;
-        *) [ -n "$sp" ] && kill -s "$a" -- "-$sp" 2>/dev/null ;;
-        esac
+        if session_alive "$seq"; then
+            case "$a" in
+            ''|*[!A-Za-z0-9]*) : ;;
+            *) kill -s "$a" -- "-$sp" 2>/dev/null ;;
+            esac
+        fi
         ;;
     KILL)
-        sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)
-        [ -n "$sp" ] && kill -9 -- "-$sp" 2>/dev/null
+        # Liveness + start-time check first: a stale pid file plus pid reuse
+        # would SIGKILL an unrelated process group as root.
+        if session_alive "$seq"; then
+            kill -9 -- "-$sp" 2>/dev/null
+        fi
         ;;
     QUIT) cleanup ;;
     *) printf 'ERR\t%s\tunknown frame %s\n' "$seq" "$kind" >&9 ;;

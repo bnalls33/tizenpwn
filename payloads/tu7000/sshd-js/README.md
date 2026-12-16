@@ -24,8 +24,10 @@ implemented in JS:
 
 On the target's Node v4.4.3 / libuv 1.8.0, `child_process.spawn` aborts the
 process — `uv_close: Assertion '0' failed` (rc=134) — and the child never
-executes, so exec/PTY/SFTP/SCP would all die on the first remote command. The
-abort is in the shared libuv layer: `ProcessWrap` never calls
+executes, so every exec/PTY session (and the remote `scp -t` of a legacy
+transfer) would die on the first remote command. SFTP is the exception:
+`ssh2-streams` serves it in-process, so it never spawned anything and never
+hit the abort. The abort is in the shared libuv layer: `ProcessWrap` never calls
 `uv_process_init`, so the process handle type stays `UV_UNKNOWN` until
 `uv_spawn`, and `uv_close` then hits `default: assert(0)`. A fresh `Process`
 closed without spawning crashes too, and the child never runs — so the crash
@@ -37,9 +39,14 @@ shell/exec/PTY to a **resident bash worker** (`ssh-exec-worker.sh`, started via
 control FIFOs (`ctrl.in`/`ctrl.out` plus a per-session `s<N>.in`/`s<N>.out`).
 The session stdout FIFO is opened `'r'` and its fds close only from the
 reader's `'end'` handler. `UV_THREADPOOL_SIZE=16` is set on the server and the
-route process; the worker's `quote()` wraps commands in single quotes so
-multi-command exec works. `start-sshd.sh` checks the worker FIFO
-(`ensure_worker`) and kills a stale supervisor before starting.
+route process, and the server caps concurrent sessions (`MAX_SESSIONS = 14`)
+so the pool cannot exhaust. The worker's `quote()` (`printf '%q'`) re-parses a
+command as one word whatever it contains, so multi-command exec works.
+`start-sshd.sh` retires an impostor pidfile holder (cmdline-checked), takes an
+atomic start lock against concurrent invocations, and `ensure_worker` waits
+for the NEW worker (pid + cmdline + fresh control FIFOs) before starting node;
+a listener that exits rc=3 (port already served) retires instead of fighting
+a concurrent starter.
 
 This keeps `ssh2`'s external SSH contract unchanged — only the internal
 execution path differs — so the host suite (exec, PTY, login-shell PTY,
@@ -57,8 +64,9 @@ regression gate.
   authenticate** with this stack.
 - Modern OpenSSH clients need `-o HostKeyAlgorithms=+ssh-rsa` for the RSA host
   key. KEX `diffie-hellman-group14-sha256` works without an override.
-- PTY sessions are approximately 80x24. `window-change` is accepted but not
-  applied because `script` owns the PTY.
+- PTY sessions start at 80x24. `window-change` is relayed end to end: the
+  server writes a `RESIZE` frame and the session's resize reader applies `stty`
+  to the PTY (verified `24 80` → `40 100` mid-session over real SSH).
 
 ## Why the vendored `ssh2` is patched
 
@@ -68,20 +76,53 @@ The SFTP subsystem in `ssh2@0.8.9` closes the channel without an
 `exit-status 0` after a clean close. Do not replace the vendored tree with an
 unpatched npm install without re-applying that change.
 
-## Run
+The change is committed as `ssh2-sftp-exit-status.patch` (a stock-vs-vendored
+diff touching `lib/server.js` only). `node_modules` is gitignored; reinstall
+and re-apply with:
 
 ```console
-node server.js \
+npm install --no-audit --no-fund
+patch -p1 -d node_modules < ssh2-sftp-exit-status.patch
+```
+
+`test_host.sh` preflights the patch marker and, when it is missing, says so
+and exercises legacy `scp -O` only instead of aborting silently at the modern
+`scp` line.
+
+## Run
+
+The listener needs the worker, so the supported entry point is
+`start-sshd.sh` (boot canary and manual runs): it retires an impostor pidfile,
+takes a start lock, starts the worker, and supervises `server.js` (restart on
+exit, retire on rc=3). It passes `--worker-run` and owns the pidfile; the
+server runs with `--pid-file ""` so it never clobbers it.
+
+```console
+/opt/tizenpwn-ssh/start-sshd.sh
+```
+
+Direct invocation works once the worker is running (same FIFOs):
+
+```console
+UV_THREADPOOL_SIZE=16 node server.js \
   --listen 0.0.0.0:2222 \
   --host-key /opt/tizenpwn-ssh/etc/ssh_host_rsa_key \
   --authorized-keys /opt/tizenpwn-ssh/etc/authorized_keys \
   --log /opt/tizenpwn-ssh/var/sshd.log \
-  --pid-file /opt/tizenpwn-ssh/var/sshd.pid \
+  --pid-file "" \
   --user root \
   --home /root \
   --shell /bin/bash \
-  --script /usr/bin/script
+  --worker-run /opt/tizenpwn-ssh/var/worker
 ```
+
+With no worker running, the server retries the control-FIFO open 5 times (1 s
+apart) and then exits rc=1 for the supervisor's restart loop. `--verbose`
+adds the per-chunk debug lines (off by default, so the log stays small);
+`--log-commands` additionally logs each remote command. Both are opt-in — the
+production start passes neither and the log stays `0644` without commands in
+it. The worker owns the script path (`SSH_WORKER_SCRIPT`); there is no
+`--script` flag.
 
 The host key and `authorized_keys` must be owned by the server user and must
 not be group- or world-accessible. `--log -` writes to stderr; otherwise a
@@ -90,14 +131,19 @@ not be group- or world-accessible. `--log -` writes to stderr; otherwise a
 ## Host test
 
 ```console
-NODE=/path/to/node-v4.4.3/bin/node ./test_host.sh
+./test_host.sh                                   # host node
+NODE=/path/to/node-v4.4.3/bin/node ./test_host.sh # target node
 ```
 
-The script expects the host Node to be able to run Node 4.4 code and uses
-`/usr/bin/script`. It tests exec, PTY, SFTP, modern SCP, legacy SCP, and
-password/keyless rejection. The script is currently under investigation for a
-hang on some host Node combinations; the manual commands in the status document
-are the authoritative evidence.
+The suite needs `timeout`, `seq`, and the OpenSSH tools on PATH, plus the
+patched vendored `ssh2` (see above; without the patch it says so and tests
+legacy `scp -O` only). On macOS it emulates GNU `script` with a pty shim; the
+TV runs real GNU `script`. Coverage: exec, PTY, login-shell PTY, exit-code
+propagation, worker-direct RESIZE/SIG relay frames, server-side `window-change`
+and signal relay (ssh2 client probes), four concurrent sessions, SFTP, modern
+`scp` and legacy `scp -O`, password/keyless rejection, and SIGTERM shutdown
+with a session open (server and worker must both retire). `JS_HOST_TEST_OK`
+is the pass signal.
 
 ## Client examples
 

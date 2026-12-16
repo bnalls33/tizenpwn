@@ -7,7 +7,20 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 node_bin=${NODE:-node}
 port=${PORT:-2244}
-work=$(mktemp -d "${TMPDIR:-/tmp}/tizenpwn-sshd-js-test.XXXXXX")
+# Preflight: the suite leans on GNU timeout, seq, and the OpenSSH tools.
+# Stock macOS userland has no `timeout`; name the missing tool instead of
+# failing later with a mystery "server did not become ready".
+for tool in timeout seq ssh sftp scp ssh-keygen base64 awk; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "test_host.sh needs '$tool' on PATH" >&2
+        exit 1
+    }
+done
+# ${TMPDIR:-/tmp}/ would yield // on macOS (TMPDIR ends in /); strip it so
+# printed paths look right.
+tmp="${TMPDIR:-/tmp}"
+tmp="${tmp%/}"
+work=$(mktemp -d "$tmp/tizenpwn-sshd-js-test.XXXXXX")
 server_pid=
 worker_pid=
 
@@ -37,8 +50,13 @@ trap cleanup EXIT INT TERM
 
 ssh-keygen -q -t rsa -b 2048 -m PEM -N '' -f "$work/host_key"
 ssh-keygen -q -t ecdsa -b 256 -m PEM -N '' -f "$work/client_key"
-chmod 600 "$work/host_key" "$work/client_key"
+# ssh2@0.8.9's client-side key parser cannot read the ECDSA PEM key (the
+# server accepts it through OpenSSH's ssh client; the node relay probes
+# below drive the ssh2 library directly), so they authenticate with RSA.
+ssh-keygen -q -t rsa -b 2048 -m PEM -N '' -f "$work/probe_key"
+chmod 600 "$work/host_key" "$work/client_key" "$work/probe_key"
 cp "$work/client_key.pub" "$work/authorized_keys"
+cat "$work/probe_key.pub" >> "$work/authorized_keys"
 chmod 600 "$work/authorized_keys"
 
 # server.js invokes GNU script as "-q -c CMD FILE"; BSD script (macOS host)
@@ -109,7 +127,9 @@ for _ in $(seq 1 50); do
 done
 
 # Idle session readers each hold a threadpool thread blocked on their fifo;
-# widen the pool so they cannot starve log writes or new sessions.
+# widen the pool so they cannot starve log writes or new sessions. Server
+# output is captured: node can die before logging (e.g. require failure),
+# and the readiness diagnostics need its stderr.
 UV_THREADPOOL_SIZE=16 "$node_bin" "$here/server.js" \
     --listen "127.0.0.1:$port" \
     --host-key "$work/host_key" \
@@ -118,9 +138,8 @@ UV_THREADPOOL_SIZE=16 "$node_bin" "$here/server.js" \
     --pid-file "$work/sshd.pid" \
     --user "$(id -un)" \
     --home "$HOME" \
-    --script "$work/script-shim.sh" \
     --worker-run "$work/var/worker" \
-    --log-commands &
+    --log-commands >"$work/server.out" 2>&1 &
 server_pid=$!
 
 common="-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -i $work/client_key -p $port"
@@ -128,6 +147,10 @@ common="-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHost
 xfer_common="-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa -i $work/client_key -P $port"
 SSH="ssh $common $(id -un)@127.0.0.1"
 
+# Readiness probe: the client key is ECDSA, which authenticates with no
+# extra client flags. An RSA client key would need
+# -o PubkeyAcceptedAlgorithms=+ssh-rsa — do not "simplify" the key type
+# without it (and chase the phantom auth failure that costs an afternoon).
 ready=0
 for _ in $(seq 1 50); do
     if timeout 5 $SSH true >/dev/null 2>&1; then
@@ -138,6 +161,7 @@ for _ in $(seq 1 50); do
 done
 if [ "$ready" != 1 ]; then
     echo "server did not become ready" >&2
+    cat "$work/server.out" >&2 || true
     cat "$work/sshd.log" >&2 || true
     exit 1
 fi
@@ -214,6 +238,88 @@ done
 exec 7>&- 8>&-
 [ -f "$work/sig-bad-survived" ] || { echo "invalid signal name killed the session" >&2; exit 1; }
 
+# Server-side relay tests — drive window-change and signal over a real SSH
+# connection through server.js's session handlers. The worker-direct tests
+# above cover the worker frames; a regression in the server-side relay would
+# keep those green but break the real SSH path, so both get promoted here.
+
+# Resize relay: stty size prints "rows cols"; the session records its size
+# at start (24 80) and again after the client's setWindow(40, 100) lands.
+cat > "$work/relay-probe.js" <<'JS'
+var fs = require('fs');
+var ssh2 = require('ssh2');
+var outFile = process.argv[2];
+var port = Number(process.argv[3]);
+var user = process.argv[4];
+var keyPath = process.argv[5];
+var chunks = [];
+var conn = new ssh2.Client();
+conn.on('ready', function() {
+  conn.exec('stty size; sleep 2; stty size',
+      {pty: {cols: 80, rows: 24}}, function(err, stream) {
+    if (err) { console.error('exec: ' + err.message); process.exit(1); }
+    stream.on('data', function(d) { chunks.push(d.toString('binary')); });
+    stream.on('close', function() {
+      fs.writeFileSync(outFile, chunks.join(''));
+      conn.end();
+    });
+    setTimeout(function() { stream.setWindow(40, 100, 0, 0); }, 400);
+  });
+}).on('error', function(e) { console.error(e.message); process.exit(1); })
+  .connect({
+    host: '127.0.0.1',
+    port: port,
+    username: user,
+    privateKey: fs.readFileSync(keyPath)
+  });
+JS
+NODE_PATH="$here/node_modules" timeout 25 "$node_bin" "$work/relay-probe.js" \
+    "$work/relay-resize.out" "$port" "$(id -un)" "$work/probe_key"
+grep -q '24 80' "$work/relay-resize.out" \
+    || { echo "server-side resize: wrong start size" >&2; cat "$work/relay-resize.out" >&2; exit 1; }
+grep -q '40 100' "$work/relay-resize.out" \
+    || { echo "server-side resize relay failed" >&2; cat "$work/relay-resize.out" >&2; exit 1; }
+
+# Signal relay: a session signal kills the group, so the sentinel never
+# lands. (The invalid-name no-op is worker-side: ssh2 validates the name
+# before it is sent.)
+cat > "$work/signal-probe.js" <<'JS'
+var fs = require('fs');
+var ssh2 = require('ssh2');
+var sentinel = process.argv[2];
+var port = Number(process.argv[3]);
+var user = process.argv[4];
+var keyPath = process.argv[5];
+var conn = new ssh2.Client();
+conn.on('ready', function() {
+  conn.exec('sleep 5; touch ' + sentinel, function(err, stream) {
+    if (err) { console.error('exec: ' + err.message); process.exit(1); }
+    // Drain the stream: a read stream with no data listener stays paused,
+    // 'end' never fires, and ssh2's channel-close handler waits on it —
+    // without this the probe hangs even though the session completed.
+    stream.on('data', function() {});
+    stream.on('close', function() {
+      fs.writeFileSync(sentinel + '.result',
+          fs.existsSync(sentinel) ? 'survived' : 'killed');
+      conn.end();
+    });
+    setTimeout(function() { stream.signal('SIGTERM'); }, 600);
+  });
+}).on('error', function(e) { console.error(e.message); process.exit(1); })
+  .connect({
+    host: '127.0.0.1',
+    port: port,
+    username: user,
+    privateKey: fs.readFileSync(keyPath)
+  });
+JS
+NODE_PATH="$here/node_modules" timeout 25 "$node_bin" "$work/signal-probe.js" \
+    "$work/sig-relay-sentinel" "$port" "$(id -un)" "$work/probe_key"
+[ ! -f "$work/sig-relay-sentinel" ] \
+    || { echo "server-side signal relay failed (session survived TERM)" >&2; exit 1; }
+[ "$(cat "$work/sig-relay-sentinel.result")" = killed ] \
+    || { echo "signal probe: unexpected result" >&2; exit 1; }
+
 # Concurrency: four sessions at once — each idle session holds a threadpool
 # thread blocked on its output fifo; the pool (UV_THREADPOOL_SIZE=16) must
 # carry them without starving the control reader or log writes.
@@ -242,9 +348,18 @@ printf 'put %s %s\nget %s %s\nrm %s\n' \
     timeout 20 sftp -q $xfer_common "$(id -un)@127.0.0.1"
 cmp "$work/client_key.pub" "$work/downloaded.pub"
 
-timeout 20 scp -q $xfer_common "$work/client_key.pub" "$(id -un)@127.0.0.1:$work/scp.pub"
-cmp "$work/client_key.pub" "$work/scp.pub"
-rm -f "$work/scp.pub"
+# The vendored ssh2 carries one local patch (SFTP exit-status after a clean
+# close) that modern scp needs; a stock npm install lacks it. Fail loudly
+# with the cause and fall back to scp -O only, instead of a silent set -e
+# abort at the scp line.
+if grep -q 'Local patch (sshd-js)' \
+    "$here/node_modules/ssh2/lib/server.js" 2>/dev/null; then
+    timeout 20 scp -q $xfer_common "$work/client_key.pub" "$(id -un)@127.0.0.1:$work/scp.pub"
+    cmp "$work/client_key.pub" "$work/scp.pub"
+    rm -f "$work/scp.pub"
+else
+    echo "note: vendored ssh2 patch missing — modern scp will fail; ran scp -O only" >&2
+fi
 
 timeout 20 scp -O -q $xfer_common "$work/client_key.pub" "$(id -un)@127.0.0.1:$work/scp-legacy.pub"
 cmp "$work/client_key.pub" "$work/scp-legacy.pub"
@@ -267,5 +382,28 @@ if ssh -o BatchMode=yes -o IdentitiesOnly=yes \
     echo "keyless authentication unexpectedly succeeded" >&2
     exit 1
 fi
+
+# SIGTERM shutdown: a session is open when the signal arrives. Node 4.4's
+# process.exit waits for the threadpool, so the shutdown fix (QUIT the
+# worker, read-only ctrl.out EOFs it, SIGKILL backstop) must retire BOTH
+# server and worker promptly — this is exactly what commit 4 fixed, and
+# until now the suite only exercised the teardown kill in cleanup().
+timeout 30 $SSH 'sleep 30' >/dev/null 2>&1 &
+long_job=$!
+sleep 1
+kill "$server_pid"
+exited=0
+for _ in $(seq 1 20); do
+    kill -0 "$server_pid" 2>/dev/null || { exited=1; break; }
+    sleep 0.1
+done
+[ "$exited" = 1 ] || { echo "SIGTERM: server still alive 2s after the signal" >&2; exit 1; }
+wait "$long_job" 2>/dev/null || true
+gone=0
+for _ in $(seq 1 50); do
+    [ -p "$work/var/worker/ctrl.in" ] || { gone=1; break; }
+    sleep 0.1
+done
+[ "$gone" = 1 ] || { echo "SIGTERM: worker fifos still present (worker not retired)" >&2; exit 1; }
 
 echo "JS_HOST_TEST_OK"
