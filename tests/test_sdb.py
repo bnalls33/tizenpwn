@@ -96,9 +96,9 @@ def test_require_shell_injection_accepts_closed_transport(monkeypatch) -> None:
     client.require_shell_injection()
 
     assert len(injections) == 2
-    # Tie the delayed probe to the constant (3 s since commit 2418316 —
-    # the sdb relay's jitter made the 2 s delta unreliable on this TV), so
-    # the test stays in step if the constant changes again.
+    # Tie the delayed probe to the constant (the sdb relay's jitter made
+    # the 2 s delta unreliable on this TV), so the test stays in step if
+    # the constant changes again.
     assert injections == [
         "/bin/true",
         f"/bin/sleep {sdb_module.SHELL_INJECTION_DELAY_SECONDS:g}",

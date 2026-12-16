@@ -22,8 +22,7 @@ SDB_APPINSTALL_MAX_SAFE_BYTES = 510
 # The control-vs-delayed delta is the shell-execution proof. Raised from 2 s
 # to 3 s after measuring on the UN55TU700DFXZA behind the VM port forwarder:
 # the sdb relay's jitter made the 2 s delta unreliable, and 3 s was observed
-# stable there (commit 2418316). Keep test_sdb.py's assertion in step with
-# this constant.
+# stable there. Keep test_sdb.py's assertion in step with this constant.
 SHELL_INJECTION_DELAY_SECONDS = 3.0
 SHELL_INJECTION_MINIMUM_DELTA = 1.5
 REMOTE_SCRIPT_DIRECTORY = PurePosixPath("/home/owner/share/tmp/sdk_tools")

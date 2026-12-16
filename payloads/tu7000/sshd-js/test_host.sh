@@ -150,7 +150,7 @@ SSH="ssh $common $(id -un)@127.0.0.1"
 # Readiness probe: the client key is ECDSA, which authenticates with no
 # extra client flags. An RSA client key would need
 # -o PubkeyAcceptedAlgorithms=+ssh-rsa — do not "simplify" the key type
-# without it (and chase the phantom auth failure that costs an afternoon).
+# without it (the failure then reads like a bad key, not missing flags).
 ready=0
 for _ in $(seq 1 50); do
     if timeout 5 $SSH true >/dev/null 2>&1; then
@@ -386,8 +386,7 @@ fi
 # SIGTERM shutdown: a session is open when the signal arrives. Node 4.4's
 # process.exit waits for the threadpool, so the shutdown fix (QUIT the
 # worker, read-only ctrl.out EOFs it, SIGKILL backstop) must retire BOTH
-# server and worker promptly — this is exactly what commit 4 fixed, and
-# until now the suite only exercised the teardown kill in cleanup().
+# server and worker promptly — not just the teardown kill in cleanup().
 timeout 30 $SSH 'sleep 30' >/dev/null 2>&1 &
 long_job=$!
 sleep 1

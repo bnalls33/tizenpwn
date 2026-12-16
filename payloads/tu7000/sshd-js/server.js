@@ -102,9 +102,8 @@ function writeLine(line) {
 
 function log(message) { writeLine(message); }
 
-// Verbose-only diagnostics. Per-chunk/per-frame detail used to log
-// unconditionally (~390 lines per 3 MB of exec output, all synchronous on
-// the event loop); --verbose opts back in.
+// Verbose-only diagnostics: per-chunk/per-frame detail is ~390 lines per 3 MB
+// of exec output, all synchronous on the event loop; --verbose opts back in.
 function dbg(message) {
   if (config.verbose) writeLine(message);
 }
@@ -313,9 +312,7 @@ function workerStart() {
   // Read-only, unlike ctrl.in: the server never writes ctrl.out, and a
   // read-only open gets EOF when the worker exits and closes its side —
   // which lets the blocked fifo-read thread finish. Node 4.4's process.exit
-  // waits for the threadpool, so a fifo read that never EOFs hangs the exit
-  // (the half-dead server after SIGTERM: shutdown ran, exit was called, the
-  // process lived — the read stream kept one thread blocked forever).
+  // waits for the threadpool, so a fifo read that never EOFs hangs the exit.
   worker.fout = fs.openSync(config.workerRun + '/ctrl.out', 'r');
   // autoClose:false — the explicit closeSync calls below own this fd; a
   // stream-closed fd plus a manual close is a double close (EBADF on every
@@ -353,9 +350,8 @@ function workerStart() {
 
 // Single exit path: QUIT the worker, release the control fds, exit. Node
 // 4.4's process.exit waits for the threadpool, and a fifo read that never
-// EOFs hangs the exit (the half-dead-server bug), so every exit path goes
-// through here. writeSync for the QUIT: a queued fs.write would race the
-// fd closes below it.
+// EOFs hangs the exit, so every exit path goes through here. writeSync for
+// the QUIT: a queued fs.write would race the fd closes below it.
 function die(code) {
   dbg('die code=' + code);
   try { fs.writeSync(worker.fin, 'QUIT\n'); } catch (ignore) {}
