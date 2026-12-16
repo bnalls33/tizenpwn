@@ -262,7 +262,13 @@ function workerFeed(chunk) {
 
 function workerStart() {
   worker.fin = fs.openSync(config.workerRun + '/ctrl.in', 'r+');
-  worker.fout = fs.openSync(config.workerRun + '/ctrl.out', 'r+');
+  // Read-only, unlike ctrl.in: the server never writes ctrl.out, and a
+  // read-only open gets EOF when the worker exits and closes its side —
+  // which lets the blocked fifo-read thread finish. Node 4.4's process.exit
+  // waits for the threadpool, so a fifo read that never EOFs hangs the exit
+  // (the half-dead server after SIGTERM: shutdown ran, exit was called, the
+  // process lived — the read stream kept one thread blocked forever).
+  worker.fout = fs.openSync(config.workerRun + '/ctrl.out', 'r');
   worker.reader = fs.createReadStream(null, { fd: worker.fout });
   worker.reader.on('data', function(chunk) {
     log('dbg worker-frame-chunk bytes=' + chunk.length);
@@ -449,6 +455,7 @@ function startCommand(stream, command, ptyInfo) {
   var session = {
     seq: seq,
     stream: stream,
+    pty: !!ptyInfo,
     opened: false,
     finished: false,
     cleaned: false,
@@ -478,6 +485,8 @@ function startCommand(stream, command, ptyInfo) {
       process.exit(1);
     }
   }, 5000);
+  // Returned so the SSH session can relay window-change/signal requests to it.
+  return session;
 }
 
 function handleSFTP(sftp) {
@@ -762,24 +771,33 @@ var server = new ssh2.Server({
         log('session error: ' + error.message);
       });
       var ptyInfo = null;
+      // The worker session backing this SSH session (set when a shell/exec
+      // starts), so window-change and signal requests can be relayed to it.
+      var vetroSession = null;
       session.on('pty', function(acceptPty, rejectPty, info) {
         ptyInfo = info;
         acceptPty();
       });
-      session.on('window-change', function(acceptWindow, rejectWindow) {
+      session.on('window-change', function(acceptWindow, rejectWindow, info) {
         if (acceptWindow) acceptWindow();
+        // Relay: a running PTY session applies the new size (stty on its tty,
+        // over the worker's per-session resize fifo). Requests before the
+        // shell starts are covered by the PTY frame's initial dimensions.
+        if (vetroSession && vetroSession.pty && !vetroSession.finished && info) {
+          workerSend('RESIZE', vetroSession.seq, info.cols || 80, info.rows || 24);
+        }
       });
       session.on('env', function(acceptEnv) {
         if (acceptEnv) acceptEnv();
       });
       session.on('shell', function(acceptShell) {
         var stream = acceptShell();
-        startCommand(stream, null, ptyInfo);
+        vetroSession = startCommand(stream, null, ptyInfo);
       });
       session.on('exec', function(acceptExec, rejectExec, info) {
         var stream = acceptExec();
         if (config.logCommands) log('exec: ' + info.command);
-        startCommand(stream, info.command, ptyInfo);
+        vetroSession = startCommand(stream, info.command, ptyInfo);
       });
       session.on('sftp', function(acceptSftp) {
         handleSFTP(acceptSftp());
@@ -790,8 +808,13 @@ var server = new ssh2.Server({
       session.on('auth-agent', function(acceptAgent, rejectAgent) {
         if (rejectAgent) rejectAgent();
       });
-      session.on('signal', function(acceptSignal) {
+      session.on('signal', function(acceptSignal, rejectSignal, info) {
         if (acceptSignal) acceptSignal();
+        // Relay: the worker forwards the signal to the session's process
+        // group, so the whole tree (script + child, bash + children) gets it.
+        if (vetroSession && !vetroSession.finished && info && info.name) {
+          workerSend('SIG', vetroSession.seq, info.name);
+        }
       });
     });
     client.on('tcpip', function(acceptTcpip, rejectTcpip) {
@@ -838,8 +861,15 @@ function shutdown() {
       fs.unlinkSync(config.pidFile);
     }
   } catch (ignore) {}
+  // Retire the worker: its ctrl.out writer side closes, the server's blocked
+  // fifo read gets EOF, and the threadpool task that process.exit waits for
+  // can finish (node 4.4 waits for the threadpool before exiting).
+  try { workerSend('QUIT'); } catch (ignore) {}
   server.close(function() { process.exit(0); });
-  setTimeout(function() { process.exit(0); }, 1000);
+  // Backstop: SIGKILL self. process.exit can hang on node 4.4 while a
+  // threadpool thread is still blocked (a fifo read that never EOFs), and
+  // this server registers no 'exit' handlers, so nothing is lost.
+  setTimeout(function() { process.kill(process.pid, 'SIGKILL'); }, 2000);
 }
 
 process.on('uncaughtException', function(error) {

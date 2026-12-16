@@ -15,6 +15,8 @@
 #   server -> worker:  HELLO                              probe; answered READY
 #   server -> worker:  PTY <seq> <term> <cols> <rows> <b64cmd>
 #   server -> worker:  SH  <seq> <b64cmd>                empty b64 = login shell
+#   server -> worker:  RESIZE <seq> <cols> <rows>        resize a running PTY session
+#   server -> worker:  SIG <seq> <name>                  signal a session's group
 #   server -> worker:  KILL <seq>                        kill a session's group
 #   server -> worker:  QUIT                              worker exits
 #   worker -> server:  READY <uid> <gid> <pid>
@@ -23,7 +25,9 @@
 #   worker -> server:  ERR <seq> <message>              frame/launch problem
 # Session fifos live in $RUN: s<seq>.in (server writes, session reads) and
 # s<seq>.out (session writes, server reads); s<seq>.pid holds the session
-# process-group id used by KILL. Every side opens its fifos r+ so no open
+# process-group id used by KILL and SIG. PTY sessions also get s<seq>.rs:
+# the session's resize reader lives on it, and the session container writes a
+# 'q' there when the session exits. Every side opens its fifos r+ so no open
 # ever blocks and no reader/writer count can strand a fifo.
 set -u
 umask 077
@@ -36,7 +40,7 @@ WUSER=${SSH_WORKER_USER:-root}
 [ -d "$WD" ] || WD="$RUN"
 mkdir -p "$RUN" 2>/dev/null || exit 1
 cd "$RUN" || exit 1
-rm -f ctrl.in ctrl.out worker.pid s*.in s*.out s*.pid
+rm -f ctrl.in ctrl.out worker.pid s*.in s*.out s*.pid s*.rs
 mkfifo -m 600 ctrl.in ctrl.out || exit 1
 exec 8<>ctrl.in
 exec 9<>ctrl.out
@@ -54,7 +58,7 @@ cleanup() {
         [ -n "$sp" ] && kill -9 -- "-$sp" 2>/dev/null
     done
     rm -f "$RUN/ctrl.in" "$RUN/ctrl.out" "$RUN/worker.pid" \
-        "$RUN"/s*.in "$RUN"/s*.out "$RUN"/s*.pid
+        "$RUN"/s*.in "$RUN"/s*.out "$RUN"/s*.pid "$RUN"/s*.rs
     exit 0
 }
 trap 'cleanup' TERM INT HUP
@@ -79,24 +83,50 @@ start_session() {
     else
         run="cd $wdq 2>/dev/null || :; exec $SHELL_BIN -l"
     fi
+    resize_reader=''
     if [ "$mode" = PTY ]; then
         if [ -n "$cmd" ]; then
-            inner="cd $wdq 2>/dev/null || :; stty cols $cols rows $rows 2>/dev/null; export TERM='$term' COLUMNS='$cols' LINES='$rows'; exec $SHELL_BIN -c $sq"
+            body="exec $SHELL_BIN -c $sq"
         else
-            inner="cd $wdq 2>/dev/null || :; stty cols $cols rows $rows 2>/dev/null; export TERM='$term' COLUMNS='$cols' LINES='$rows'; exec $SHELL_BIN -l"
+            body="exec $SHELL_BIN -l"
         fi
+        # The session's resize reader: it runs under script's child, so its
+        # stdin is the session's PTY and stty resizes that PTY (TIOCSWINSZ ->
+        # SIGWINCH to the foreground group). RESIZE frames arrive on the
+        # session's resize fifo; the container writes a 'q' there when the
+        # session exits and the reader retires with it. The path expands now
+        # (the inner shell has no $RUN); $rc/$rr stay for the session.
+        resize_reader="( exec 4<>\"$RUN/s$seq.rs\"
+while read -r rc rr <&4; do
+    case \"\$rc\" in \"\"|*[!0-9]*) break ;; esac
+    # -f /dev/tty: a background job's stdin is /dev/null when job control is
+    # off (bash), so stty must name the session's tty explicitly — /dev/tty is
+    # the session's PTY under both GNU script (TV) and the host's pty shim.
+    stty -f /dev/tty cols \"\$rc\" rows \"\$rr\" 2>/dev/null || :
+done ) & "
+        inner="cd $wdq 2>/dev/null || :; $resize_reader stty cols $cols rows $rows 2>/dev/null; export TERM='$term' COLUMNS='$cols' LINES='$rows'; $body"
     fi
-    rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid"
+    rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid" "$RUN/s$seq.rs"
     mkfifo -m 600 "$RUN/s$seq.in" "$RUN/s$seq.out" || {
         printf 'ERR\t%s\tmkfifo failed\n' "$seq" >&9
         return 1
     }
+    if [ "$mode" = PTY ]; then
+        mkfifo -m 600 "$RUN/s$seq.rs" || {
+            printf 'ERR\t%s\tmkfifo failed\n' "$seq" >&9
+            return 1
+        }
+    fi
     printf 'WORKER_SESSION pid=%s seq=%s mode=%s\n' "$$" "$seq" "$mode"
     (
         # set -m makes the session job its own process-group leader so KILL
-        # can take out the whole tree (script + child, bash + children).
+        # and a relayed signal can take out the whole tree (script + child,
+        # bash + children, the resize reader).
         set -m
         if [ "$mode" = PTY ]; then
+            # r+ so this open never waits for a peer; the container writes the
+            # reader's 'q' here once the session exits.
+            exec 6<>"$RUN/s$seq.rs"
             env SHELL="$SHELL_BIN" "$SCRIPT_BIN" -q -e -c "$inner" /dev/null \
                 < "$RUN/s$seq.in" > "$RUN/s$seq.out" 2>&1 &
         else
@@ -107,6 +137,11 @@ start_session() {
         printf 'OK\t%s\t%s\n' "$seq" "$mode" >&9
         wait "$spid" 2>/dev/null
         printf 'EXIT\t%s\t%s\n' "$seq" "$?" >&9
+        if [ "$mode" = PTY ]; then
+            printf 'q\n' >&6 2>/dev/null || :
+            exec 6>&- 2>/dev/null || :
+            rm -f "$RUN/s$seq.rs"
+        fi
         rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid"
     ) &
     return 0
@@ -123,6 +158,27 @@ while IFS=$'\t' read -r kind seq a b c d <&8 || [ -n "$kind" ]; do
     SH)
         start_session "$seq" SH \
             "$(printf '%s' "$a" | base64 -d 2>/dev/null)" "" "" ""
+        ;;
+    RESIZE)
+        # Relay of a window-change request: cols/rows for a running PTY
+        # session, written to its resize fifo (the session's reader applies
+        # stty). Only while the session lives — an open for write would
+        # otherwise wait for a reader that is gone. kill -0: portable (the
+        # host test runs on macOS, which has no /proc).
+        sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)
+        if [ -n "$sp" ] && kill -0 "$sp" 2>/dev/null; then
+            printf '%s %s\n' "$a" "$b" >"$RUN/s$seq.rs" 2>/dev/null || :
+        fi
+        ;;
+    SIG)
+        # Relay of an SSH signal request: to the session's process group, so
+        # the whole tree (script + child, bash + children) gets it. The name
+        # is validated — kill -s takes a bare alnum name (SIGINT or INT).
+        sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)
+        case "$a" in
+        ''|*[!A-Za-z0-9]*) : ;;
+        *) [ -n "$sp" ] && kill -s "$a" -- "-$sp" 2>/dev/null ;;
+        esac
         ;;
     KILL)
         sp=$(cat "$RUN/s$seq.pid" 2>/dev/null)

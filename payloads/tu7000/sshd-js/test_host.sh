@@ -155,6 +155,80 @@ printf 'echo LOGIN_SHELL_OK\nexit\n' |
     timeout 20 ssh $common "$(id -un)@127.0.0.1" -tt >"$work/loginpty.out" 2>&1 || true
 grep -q 'LOGIN_SHELL_OK' "$work/loginpty.out"
 
+# Worker-level relay tests — RESIZE (the window-change relay) and SIG (the
+# signal relay), driven straight into ctrl.in; the server sends the same
+# frames. A worker-direct session also needs its stdin/stdout fifo peers —
+# normally the server opens them — or the session's redirect opens wait for
+# a peer forever. Both sides open r+ so no open blocks.
+wdir="$work/var/worker"
+
+# RESIZE: a PTY session records its size at start and again after a resize
+# frame (stty size prints "rows cols"). The session waits on a file so the
+# resize lands between the two reads.
+rcmd="until [ -f $work/resize-go ]; do sleep 0.1; done; stty size > $work/r1; sleep 2; stty size > $work/r2"
+rb64=$(printf '%s' "$rcmd" | base64 | tr -d '\n')
+printf 'PTY\t900\txterm\t80\t24\t%s\n' "$rb64" > "$wdir/ctrl.in"
+for _ in $(seq 1 50); do
+    [ -p "$wdir/s900.in" ] && [ -p "$wdir/s900.out" ] && break
+    sleep 0.1
+done
+[ -p "$wdir/s900.in" ] || { echo "resize session never started" >&2; exit 1; }
+exec 7<>"$wdir/s900.in" 8<>"$wdir/s900.out"
+touch "$work/resize-go"
+sleep 0.5
+printf 'RESIZE\t900\t100\t40\n' > "$wdir/ctrl.in"
+for _ in $(seq 1 60); do
+    [ -f "$work/r2" ] && break
+    sleep 0.1
+done
+exec 7>&- 8>&-
+[ "$(cat "$work/r1")" = "24 80" ] || { echo "resize: wrong start size: $(cat "$work/r1")" >&2; exit 1; }
+[ "$(cat "$work/r2")" = "40 100" ] || { echo "resize relay failed: $(cat "$work/r2")" >&2; exit 1; }
+
+# SIG: a TERM relay kills the session's whole group (the sentinel never
+# appears); an invalid signal name is validated away (the session survives).
+sb64=$(printf '%s' "sleep 30; touch $work/sig-survived" | base64 | tr -d '\n')
+printf 'SH\t901\t%s\n' "$sb64" > "$wdir/ctrl.in"
+for _ in $(seq 1 50); do
+    [ -p "$wdir/s901.in" ] && [ -p "$wdir/s901.out" ] && break
+    sleep 0.1
+done
+exec 7<>"$wdir/s901.in" 8<>"$wdir/s901.out"
+printf 'SIG\t901\tTERM\n' > "$wdir/ctrl.in"
+sleep 1
+[ -f "$work/sig-survived" ] && { echo "signal relay failed (session survived TERM)" >&2; exit 1; }
+exec 7>&- 8>&-
+
+sb64=$(printf '%s' "sleep 3; touch $work/sig-bad-survived" | base64 | tr -d '\n')
+printf 'SH\t902\t%s\n' "$sb64" > "$wdir/ctrl.in"
+for _ in $(seq 1 50); do
+    [ -p "$wdir/s902.in" ] && [ -p "$wdir/s902.out" ] && break
+    sleep 0.1
+done
+exec 7<>"$wdir/s902.in" 8<>"$wdir/s902.out"
+printf 'SIG\t902\tbad-signal\n' > "$wdir/ctrl.in"
+for _ in $(seq 1 60); do
+    [ -f "$work/sig-bad-survived" ] && break
+    sleep 0.1
+done
+exec 7>&- 8>&-
+[ -f "$work/sig-bad-survived" ] || { echo "invalid signal name killed the session" >&2; exit 1; }
+
+# Concurrency: four sessions at once — each idle session holds a threadpool
+# thread blocked on its output fifo; the pool (UV_THREADPOOL_SIZE=16) must
+# carry them without starving the control reader or log writes.
+for i in 1 2 3 4; do
+    timeout 25 $SSH "sleep 2; echo CONC_$i" >"$work/conc.$i.out" 2>&1 &
+done
+for i in 1 2 3 4; do
+    ok=0
+    for _ in $(seq 1 60); do
+        grep -q "CONC_$i" "$work/conc.$i.out" 2>/dev/null && { ok=1; break; }
+        sleep 0.5
+    done
+    [ "$ok" = 1 ] || { echo "concurrent session $i failed" >&2; cat "$work/conc.$i.out" >&2 || true; exit 1; }
+done
+
 # Exit-code propagation through script -e / the pty shim. (rc=0 guard so
 # set -e does not abort on the expected non-zero status before we capture it.)
 rc=0
