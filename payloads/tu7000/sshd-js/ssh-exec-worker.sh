@@ -37,6 +37,9 @@ SCRIPT_BIN=${SSH_WORKER_SCRIPT:-/usr/bin/script}
 SHELL_BIN=${SSH_WORKER_SHELL:-/bin/bash}
 WD=${SSH_WORKER_HOME:-/root}
 WUSER=${SSH_WORKER_USER:-root}
+# Seconds the worker keeps the session's writer side open after the OK frame
+# and defers fifo cleanup, so the listener's opens cannot race a fast exit.
+GRACE=${SSH_WORKER_GRACE:-0.3}
 [ -d "$WD" ] || WD="$RUN"
 mkdir -p "$RUN" 2>/dev/null || exit 1
 cd "$RUN" || exit 1
@@ -152,7 +155,19 @@ done ) & "
         # test runs on macOS, where the check degrades to kill -0 alone.
         awk '{print $22}' "/proc/$spid/stat" > "$RUN/s$seq.btime" 2>/dev/null || :
         printf 'OK\t%s\t%s\n' "$seq" "$mode" >&9
-        exec 7>&- 8>&-
+        # Grace window for the listener's opens. A trivial command can exit
+        # before the server reads this OK frame — frame delivery on node 4.4
+        # takes longer than the command runs — and the server's opens then
+        # race this worker's cleanup: the output fifo's read-only open finds
+        # no writer and blocks the event loop until the listener wedges, or
+        # the rm beats the open and the session reports ENOENT (rc=1) instead
+        # of its real exit status. Keep the writer side (fd 8) open and defer
+        # the cleanup by GRACE seconds so both opens land inside the window.
+        # fd 7 still closes immediately: an inherited r+ writer on stdin
+        # would keep scp -t waiting for an EOF that already arrived.
+        exec 7>&-
+        sleep "$GRACE" 2>/dev/null || :
+        exec 8>&-
         wait "$spid" 2>/dev/null
         printf 'EXIT\t%s\t%s\n' "$seq" "$?" >&9
         if [ "$mode" = PTY ]; then
@@ -160,6 +175,7 @@ done ) & "
             exec 6>&- 2>/dev/null || :
             rm -f "$RUN/s$seq.rs"
         fi
+        sleep "$GRACE" 2>/dev/null || :
         rm -f "$RUN/s$seq.in" "$RUN/s$seq.out" "$RUN/s$seq.pid" \
             "$RUN/s$seq.btime"
     ) &
